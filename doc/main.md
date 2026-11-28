@@ -8,10 +8,16 @@ It can be stored as a file or placed directly in (memory-mapped) storage. It is 
 
 *Part 1* is the editable format, meant for devices that run a filesystem (e.g. littlefs).
 Every chunk is stored as a separate file with exactly the same layout as in Part 2, CRC included.
-`MAGIC` is stored at the beginning of the `META` file and reads `"PTSCD 1.0 p1"`.
+The files are stored in the root directory of the filesystem and named after their chunk:
+`meta.bin`, `cdat.bin`, `name.bin`, `keys.bin`, `dial.bin`, `cont.bin` and `zone.bin`.
+Files of optional chunks are present only if the chunk is used.
+`MAGIC` is stored at the beginning of `meta.bin` and reads `"PTSCD 1.0 p1"`.
+It is not covered by the `META` chunk CRC, the same as in Part 2.
 Part 1 editing rules:
   - Entries have fixed size and are modified in place.
   - A new entry is appended at the end of its chunk, and the entry count is incremented.
+  - Exception: members of a zone must be consecutive, so `zone.bin` is rewritten as a whole
+    whenever zone membership changes.
   - An entry is deleted by marking it, not by removing it, so that references stay valid:
     a channel by clearing its `active` flag, a name by zeroing it, any other entry by setting all of its bytes to `0xFF`.
   - After a file is modified, its CRC is recomputed.
@@ -19,6 +25,9 @@ Part 1 editing rules:
 
 A Part 1 codeplug is converted to Part 2 by concatenating the files in the chunk order given below,
 dropping deleted entries, renumbering all references and recomputing all CRCs.
+References to deleted entries become "no reference", with two exceptions:
+zone members that point to deleted channels are removed from their zones,
+and dial entries that point to deleted channels are deleted.
 A Part 2 codeplug contains no deleted entries.
 
 ## Chunks
@@ -28,6 +37,7 @@ The default byte order is little-endian, unless specified otherwise.
 Chunks appear in the following order: `MAGIC`, `META`, `CDAT`, `NAME`, followed by
 zero or more tagged, optional chunks (`KEYS`, `DIAL`, `CONT`, `ZONE`, and any future additions) in any order.
 The mandatory chunks carry no tag and are located by their fixed position.
+Each chunk type appears at most once.
 
 #### Alignment
 Every chunk is a multiple of 4 bytes long and every entry starts at a 4-byte aligned
@@ -52,7 +62,8 @@ Any future optional chunk type must begin with a 4-character tag followed by a 4
 so that parsers which do not recognize it can skip it safely.
 
 #### References
-All references to entries of other chunks (`NameRef`, `EncrKey`, `SignKey`, `MemberRef`, `*ChunkLoc`)
+All references to entries of other chunks (`NameRef`, `ChanRef`, `KeyRef`, `ContRef`, `EncrKey`, `SignKey`,
+`MemberRef`, `URRef`, `RPT1Ref`, `RPT2Ref`)
 are zero-based entry indices. The all-ones value (`0xFF` for 1-byte fields, `0xFFFF` for 2-byte fields)
 means "no reference".
 
@@ -69,8 +80,8 @@ A string that fills the field entirely is not null-terminated.
   ```
   META_CHUNK = [
     CreatedAt (4B, unsigned unix epoch),
-    Author (32B, null-padded),
-    ToolVersion (16B, null-padded),
+    Author (32B, zero-padded),
+    ToolVersion (16B, zero-padded),
     ChunkCRC (4B),
   ]
   ```
@@ -133,7 +144,7 @@ the underlying mode, frequency and bandwidth (e.g. broadcast FM is `FM` with `BW
 Per-mode data (always 9 bytes, unused space is zero-padded):
 | Mode         | Structure (field sizes in bytes)                                   |
 |--------------|--------------------------------------------------------------------|
-| FM           | Tone_RX (1), Tone_TX (1), BW (1), ToneFlags (1)                    |
+| FM           | Tone_RX (1), Tone_TX (1), BW (1), ToneFlags (1), EncrKey (1)       |
 | AM           | BW (1)                                                             |
 | LSB/USB      | BW (1)                                                             |
 | CW           | BW (1), Sideband (1)                                               |
@@ -143,7 +154,7 @@ Per-mode data (always 9 bytes, unused space is zero-padded):
 | DMR          | CC/TS (1), TG (3), EncrKey (1)                                     |
 | P25          | NAC (2), TGID (2), EncrKey (1)                                     |
 | NXDN         | RAN (1), TG (2), EncrKey (1)                                       |
-| TETRA        | ISSI (3), GSSI (3), CallType (1)                                   |
+| TETRA        | ISSI (3), GSSI (3), CallType (1), EncrKey (1)                      |
 | POCSAG       | Baud (1), RIC (3)                                                  |
 | dPMR         | ColourCode (3), ID (3), EncrKey (1)                                |
 | D-Star       | URRef (2), RPT1Ref (2), RPT2Ref (2)                                |
@@ -245,7 +256,7 @@ Notes:
   - Power is stored as `uint8_t` with 0.25dBm steps (`dec = enc \* 0.25dBm`). This covers 1mW up to over 2kW.
   - `EncrKey` and `SignKey` point to `KEYS` chunk entries for both encryption and authentication (private keys for signatures). Both fields can be left unused if the corresponding flags are not set.
 
-### NAME  chunk (32 bytes per entry)
+### NAME chunk (32 bytes per entry)
 Chunk structure:
   ```
   NAME_CHUNK = [
@@ -323,17 +334,19 @@ Chunk structure:
 The following structure is repeated for every dial entry:
   ```
   DIAL_DATA = [
-    NAMEChunkLoc (2B),
-    CDATChunkLoc (2B),
-    KEYSChunkLoc (1B),
+    NameRef (2B),
+    ChanRef (2B),
+    KeyRef (1B),
     Pad (1B),
-    CONTChunkLoc (2B),
+    ContRef (2B),
   ]
   ```
 
 Selecting a dial entry tunes the radio to the referenced channel, then applies the overrides:
-  - If `KEYSChunkLoc` is not `0xFF`, the referenced key replaces the channel's `EncrKey`.
-  - If `CONTChunkLoc` is not `0xFFFF`, the ID of the referenced contact replaces the channel's destination:
+  - `ChanRef` points to a `CDAT` chunk entry and must not be "no reference".
+  - If `KeyRef` is not `0xFF`, the referenced key replaces the channel's `EncrKey` and encryption is enabled,
+    as if the channel's `encrypted` flag were set. If the channel's mode has no `EncrKey` field, the dial entry is invalid.
+  - If `ContRef` is not `0xFFFF`, the ID of the referenced contact replaces the channel's destination:
 
     | Channel mode | Contact `Kind`  | Replaced field                    |
     |--------------|-----------------|-----------------------------------|
@@ -346,12 +359,13 @@ Selecting a dial entry tunes the radio to the referenced channel, then applies t
     | dPMR         | 0x08            | `ID`                              |
 
     Any other combination of channel mode and contact `Kind` makes the dial entry invalid.
+    TETRA ISSI contacts (`Kind` 0x04) are not dial targets: TETRA dial entries make group calls only.
 
 The channel entry itself is not modified.
 
 ### CONT chunk (12 bytes per entry)
 This is the contact list - a look-up table for mode-dependent identifiers (IDs).
-The `CONT` chunk is present only if required/used. The contents should be sorted by (`Kind`, `ID`).
+The `CONT` chunk is present only if required/used. The contents must be sorted by (`Kind`, `ID`).
 `ID` is compared as an unsigned 48-bit little-endian integer.
 That allows the look-up table to be searched using binary search.
 
@@ -372,7 +386,7 @@ The following structure is repeated for every contact entry:
   CONT_DATA = [
     Kind (1B),
     ID (6B),
-    NAMEChunkLoc (2B),
+    NameRef (2B),
     Pad (3B),
   ]
   ```
@@ -382,7 +396,7 @@ Valid `Kind` fields are:
 |---------|---------------------------|
 | 0x00    | DMR talkgroup ID          |
 | 0x01    | DMR private call ID       |
-| 0x02    | M17 SRC ID                |
+| 0x02    | M17 station ID            |
 | 0x03    | M17 reflector ID          |
 | 0x04    | TETRA ISSI                |
 | 0x05    | TETRA GSSI                |
