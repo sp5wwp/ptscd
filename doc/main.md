@@ -189,6 +189,10 @@ Note:
   - `CallType` is TETRA-specific.
   - `Baud` (POCSAG): 0: 512 Bd, 1: 1200 Bd, 2: 2400 Bd. `RIC` uses its 21 least significant bits.
   - `URRef`, `RPT1Ref` and `RPT2Ref` (D-Star) point to `NAME` chunk entries holding the callsigns.
+  - `DST` (M17) holds the base-40 encoded address, as returned by libm17's `encode_callsign_value()`,
+    stored as an unsigned 48-bit little-endian integer. This includes the broadcast address `@ALL` (`0xFFFFFFFFFFFF`)
+    and `#` addresses. M17 contact IDs (`Kind` 0x02 and 0x03) use the same encoding, so a contact's `ID`
+    can be copied to `DST` unchanged. Note that the Link Setup Frame carries the same value big-endian.
   - `SF` (LoRa) is the spreading factor (5 to 12). `CR` is the coding rate: 1: 4/5, 2: 4/6, 3: 4/7, 4: 4/8. `Preamble` is the preamble length in symbols.
   - `Submode` (FreeDV): 0: 1600, 1: 700C, 2: 700D, 3: 700E, 4: 2020, 5: 2020B. Other values are reserved.
   - `NameRef` points directly to a `NAME` chunk entry.
